@@ -1,0 +1,96 @@
+#!/bin/sh
+# First-boot defaults for Youhua PT1570-R10 (4GE) in this repo:
+# - wired WAN: lan1 (DHCP client)
+# - wired LAN: lan2 lan3 lan4 bridged in br-lan
+# - LAN address: 192.168.2.1/24
+# - LuCI/SSH login: root / root
+# - timezone Asia/Shanghai, LuCI Chinese + Argon
+# - WiFi 2.4G / 5G default country US
+#
+# Filename starts with 99-zz so it runs AFTER upstream uci-defaults scripts.
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+
+# root password: root (SHA-512 crypt hash, same as ZX279133 repo)
+ROOT_HASH='$6$ztewtfroot$NU7kllrG/H61kqqyXkboKsobdL7yL0y6J8zGPweOvVXc70w.iJReO6AI7xUTkmKS4ajH6NNK.DK5oZ2fh3e82/'
+
+if [ -f /etc/shadow ]; then
+	if grep -q '^root:' /etc/shadow; then
+		awk -v h="$ROOT_HASH" 'BEGIN { FS=OFS=":" } $1 == "root" { $2=h } { print }' /etc/shadow > /etc/shadow.tmp
+		cat /etc/shadow.tmp > /etc/shadow
+		rm -f /etc/shadow.tmp
+	else
+		echo "root:${ROOT_HASH}:0:99999:7:::" >> /etc/shadow
+	fi
+fi
+
+# Locate existing br-lan device section (usually anonymous @device[0]).
+BR_SEC=""
+for s in $(uci -q show network 2>/dev/null | sed -n 's/^network\.\([^.]*\)=device$/\1/p'); do
+	if [ "$(uci -q get "network.$s.name")" = "br-lan" ]; then
+		BR_SEC="$s"
+		break
+	fi
+done
+if [ -z "$BR_SEC" ]; then
+	BR_SEC="brlan"
+	uci -q set network.$BR_SEC=device
+fi
+
+uci -q set network.$BR_SEC.name='br-lan'
+uci -q set network.$BR_SEC.type='bridge'
+uci -q set network.$BR_SEC.vlan_filtering='0'
+uci -q delete network.$BR_SEC.ifname
+uci -q delete network.$BR_SEC.ports
+for p in lan2 lan3 lan4; do
+	uci -q add_list network.$BR_SEC.ports="$p"
+done
+
+# LAN interface: br-lan over lan2..lan4, static 192.168.2.1/24
+uci -q set network.lan=interface
+uci -q set network.lan.device='br-lan'
+uci -q delete network.lan.ifname
+uci -q delete network.lan.type
+uci -q set network.lan.proto='static'
+uci -q set network.lan.ipaddr='192.168.2.1'
+uci -q set network.lan.netmask='255.255.255.0'
+uci -q set network.lan.auto='1'
+uci -q delete network.lan.gateway
+uci -q delete network.lan.dns
+
+# WAN interface: lan1 as DHCP client
+uci -q set network.wan=interface
+uci -q set network.wan.device='lan1'
+uci -q delete network.wan.ifname
+uci -q set network.wan.proto='dhcp'
+uci -q set network.wan.metric='10'
+uci -q delete network.wan.ipaddr
+uci -q delete network.wan.netmask
+uci -q delete network.wan.gateway
+uci -q delete network.wan.dns
+
+# IPv6 WAN on the same port
+uci -q set network.wan6=interface
+uci -q set network.wan6.device='lan1'
+uci -q delete network.wan6.ifname
+uci -q set network.wan6.proto='dhcpv6'
+
+# System: hostname / timezone Asia/Shanghai
+uci -q set system.@system[0].hostname='PT1570-R10'
+uci -q set system.@system[0].zonename='Asia/Shanghai'
+uci -q set system.@system[0].timezone='CST-8'
+
+# LuCI: Chinese UI + Argon theme
+uci -q set luci.main.lang='zh_cn'
+uci -q set luci.themes.Argon='/luci-static/argon'
+uci -q set luci.main.mediaurlbase='/luci-static/argon'
+
+# WiFi: both radios default to US country (needed for 160MHz on 5G)
+for sec in $(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.]*\)=wifi-device$/\1/p'); do
+	uci -q set wireless.$sec.country='US'
+done
+
+uci -q commit network
+uci -q commit system
+uci -q commit luci 2>/dev/null || true
+uci -q commit wireless 2>/dev/null || true
+exit 0
