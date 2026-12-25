@@ -1,0 +1,452 @@
+name: Build RTL9617C Firmware (PT1570-R10)
+
+# ============================================================================
+# 友华 PT1570-R10（4GE，RTL9617C / Realtek Taurus）ImmortalWrt 云编译
+#
+# 上游：crysister/rtl9617c-immortalwrt（默认 master，Linux 6.18）
+# 用法：Actions → Build RTL9617C Firmware (PT1570-R10) → Run workflow → 勾插件 → 跑
+#
+# 与 zwrt-zx279133v1-build 同款的使用体验：
+#  - 仓库只放「配置 + 工作流」，不 fork 上游源码
+#  - 插件用 configs/plugins/*.config 片段拼接，scripts/gen-config.sh 组装 .config
+#  - defconfig 后逐项断言「我选的包还在」，被 kconfig 静默裁掉就报错停下
+#  - 默认 LAN1=WAN、LAN2~LAN4=LAN、192.168.2.1、root/root、中文 + Argon
+# ============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      passwall:
+        description: "PassWall 档位（standard = 仅 Sing-Box 内核 + SmartDNS，不含 Xray/haproxy）"
+        type: choice
+        required: true
+        default: standard
+        options:
+          - none
+          - standard
+          - full
+      openclash:
+        description: "集成 OpenClash（内置 Clash.Meta 核心，含 ruby 依赖）"
+        type: boolean
+        default: true
+      istore:
+        description: "集成 iStore 软件中心（会额外拉 linkease/istore 源）"
+        type: boolean
+        default: false
+      adguardhome:
+        description: "集成 AdGuard Home（DNS 去广告；与 OpenClash/PassWall 抢 53 端口）"
+        type: boolean
+        default: false
+      zerotier:
+        description: "集成 ZeroTier 异地组网"
+        type: boolean
+        default: false
+      upnp_wol_ddns:
+        description: "集成 UPnP 端口映射 / 网络唤醒 / DDNS(Cloudflare)"
+        type: boolean
+        default: true
+      diskman:
+        description: "集成 DiskMan 磁盘管理（USB 存储、格式化、SMART）"
+        type: boolean
+        default: true
+      diag_tools:
+        description: "集成 ttyd 网页终端 + iperf3 / tcpdump / htop / nano"
+        type: boolean
+        default: true
+      initramfs:
+        description: "同时产出 initramfs-recovery.itb（内存版，首刷 TFTP 引导与救砖必备）"
+        type: boolean
+        default: true
+      extra_packages:
+        description: "额外包，空格分隔（如 luci-app-mosdns kmod-usb-net-rndis；前缀 ! 表示排除）"
+        type: string
+        default: ""
+      source_ref:
+        description: "上游源码分支或提交（默认 master 最新）"
+        type: string
+        default: "master"
+      publish_release:
+        description: "发布 Release（关掉则只留 Actions 产物）"
+        type: boolean
+        default: true
+
+  # 想每周自动跟一次上游就取消下面两行注释（北京时间周一 03:30）
+  # schedule:
+  #   - cron: "30 19 * * 0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-pt1570-r10
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: PT1570-R10 | passwall=${{ inputs.passwall }} | openclash=${{ inputs.openclash }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      CCACHE_MAXSIZE: 4G
+      GOPROXY: https://proxy.golang.org,https://goproxy.cn,direct
+      OPENWRT_DIR: openwrt
+      TZ: Asia/Shanghai
+
+    steps:
+      - name: 检出本仓库（只有配置和工作流）
+        uses: actions/checkout@v4
+
+      - name: 腾出磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h /
+
+      - name: 安装编译依赖与 Rust 工具链
+        env:
+          DEBIAN_FRONTEND: noninteractive
+          NEEDRESTART_MODE: a
+          APT_LISTCHANGES_FRONTEND: none
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND NEEDRESTART_MODE APT_LISTCHANGES_FRONTEND
+
+          # 只摘掉 Microsoft 第三方源，保留 ubuntu.sources（24.04 主源在 deb822 文件里）
+          sudo cp -a /etc/apt/sources.list.d/ubuntu.sources /tmp/ubuntu.sources.bak 2>/dev/null || true
+          MS_LISTS=$(grep -rl 'packages\.microsoft\.com' /etc/apt/sources.list.d/ 2>/dev/null || true)
+          if [ -n "$MS_LISTS" ]; then sudo rm -f $MS_LISTS; echo "removed: $MS_LISTS"; fi
+          if [ -f /tmp/ubuntu.sources.bak ] && [ ! -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo cp -a /tmp/ubuntu.sources.bak /etc/apt/sources.list.d/ubuntu.sources
+          fi
+
+          APT_OPTS="-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2 -o DPkg::Lock::Timeout=90 -o Dpkg::Use-Pty=0"
+
+          echo ">>> apt-get update"
+          for i in 1 2 3; do
+            if sudo -E timeout --kill-after=10s 240 apt-get $APT_OPTS update; then break; fi
+            if [ "$i" = "3" ]; then echo "::error::apt-get update 连续失败或超时"; exit 1; fi
+            echo "apt-get update 第 $i 次失败/超时，重试..."
+            sleep 10
+          done
+
+          sudo -E dpkg --configure -a || true
+
+          PACKAGES=(
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential
+            bzip2 ccache clang cmake cpio curl device-tree-compiler fastjar file flex gawk gettext
+            gcc-multilib g++-multilib git gperf haveged help2man intltool libc6-dev-i386
+            libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libgnutls28-dev libjson-c-dev
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libncursesw5-dev
+            libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev lld llvm
+            lrzsz mkisofs msmtp ninja-build p7zip p7zip-full patch pkgconf
+            python3 python3-pyelftools python3-setuptools qemu-utils re2c rsync scons
+            squashfs-tools subversion swig texinfo time uglifyjs upx-ucl unzip vim wget
+            xmlto xsltproc xxd zlib1g-dev zstd
+          )
+
+          echo ">>> apt-get install（最多重试 3 次，单次上限 15 分钟）"
+          for i in 1 2 3; do
+            if sudo -E timeout --kill-after=20s 900 apt-get $APT_OPTS install -y "${PACKAGES[@]}"; then break; fi
+            if [ "$i" = "3" ]; then echo "::error::apt-get install 连续失败或超时"; exit 1; fi
+            echo "apt-get install 第 $i 次失败/超时，重试..."
+            sudo -E dpkg --configure -a || true
+            sleep 15
+          done
+
+          sudo -E apt-get $APT_OPTS autoremove --purge -y || true
+          sudo -E apt-get $APT_OPTS clean
+
+          # Rust：rtl9617c-pon-control（Rust OMCI）与 openwrt-fttr 需要 cargo + aarch64 musl target
+          export PATH="$HOME/.cargo/bin:/usr/share/rust/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            echo "--- 安装 rustup 工具链 ---"
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          export PATH="$HOME/.cargo/bin:/usr/share/rust/.cargo/bin:$PATH"
+          rustup target add aarch64-unknown-linux-musl
+          CARGO_BIN_DIR="$(dirname "$(command -v cargo)")"
+          echo "$CARGO_BIN_DIR" >> "$GITHUB_PATH"
+          echo "Rust: $(rustc --version) / $(cargo --version)"
+          echo "LLVM: $(clang --version | head -1)"
+          df -h /
+
+      - name: 拉取上游 ImmortalWrt 源码
+        id: src
+        env:
+          REF: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          git init "$OPENWRT_DIR"
+          git -C "$OPENWRT_DIR" remote add origin https://github.com/crysister/rtl9617c-immortalwrt.git
+          if ! git -C "$OPENWRT_DIR" fetch --depth=1 origin "$REF"; then
+            echo "浅拉取失败，尝试完整拉取指定 ref..."
+            git -C "$OPENWRT_DIR" fetch origin "$REF"
+          fi
+          git -C "$OPENWRT_DIR" checkout -q FETCH_HEAD
+          SHA=$(git -C "$OPENWRT_DIR" rev-parse --short HEAD)
+          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "date=${DATE}" >> "$GITHUB_OUTPUT"
+          echo "tag=pt1570-r10-${DATE}-${SHA}-r${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "源码 ${REF} -> ${SHA}"
+
+      - name: 恢复 ccache 与 dl 下载缓存
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            openwrt/.ccache
+            openwrt/dl
+          key: pt1570-${{ hashFiles('configs/**', 'scripts/**', 'packages/**', 'files/**') }}-${{ inputs.source_ref }}-${{ github.run_id }}
+          restore-keys: |
+            pt1570-${{ hashFiles('configs/**', 'scripts/**', 'packages/**', 'files/**') }}-${{ inputs.source_ref }}-
+            pt1570-${{ hashFiles('configs/**', 'scripts/**', 'packages/**', 'files/**') }}-
+            pt1570-
+
+      - name: 清理 Go 模块缓存（防止半残缓存带毒）
+        run: |
+          rm -rf "$OPENWRT_DIR/dl/go-mod-cache"
+          echo "dl 缓存条目：$(ls "$OPENWRT_DIR/dl" 2>/dev/null | wc -l)"
+
+      - name: 注入 overlay、核心包与 iStore 源
+        env:
+          INPUT_OPENCLASH: ${{ inputs.openclash }}
+          INPUT_ISTORE: ${{ inputs.istore }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$OPENWRT_DIR/files"
+          cp -a files/. "$OPENWRT_DIR/files/"
+          find "$OPENWRT_DIR/files/etc/uci-defaults" "$OPENWRT_DIR/files/etc/board.d" -type f -exec chmod +x {} \; 2>/dev/null || true
+          echo "已注入默认 overlay 文件："
+          find "$OPENWRT_DIR/files" -type f -print
+
+          if [ "$INPUT_OPENCLASH" = "true" ]; then
+            mkdir -p "$OPENWRT_DIR/package/openclash-core-meta"
+            cp packages/openclash-core-meta/Makefile "$OPENWRT_DIR/package/openclash-core-meta/Makefile"
+            echo "已注入 openclash-core-meta 包"
+          fi
+
+          if [ "$INPUT_ISTORE" = "true" ]; then
+            echo '' >> "$OPENWRT_DIR/feeds.conf.default"
+            echo 'src-git istore https://github.com/linkease/istore;main' >> "$OPENWRT_DIR/feeds.conf.default"
+            echo "已追加 iStore feed"
+          fi
+
+          # 锁定 RTL9617C 专属 feeds 到已验证的提交，避免 main 漂移
+          cd "$OPENWRT_DIR"
+          sed -i -E 's#^(src-git rtl9617c https://github.com/crysister/rtl9617c-packages\.git).*#\1^d7e2e87ca045ed151cb3f52872cd547094916e67#' feeds.conf.default
+          sed -i -E 's#^(src-git rtl9617c_toys https://github.com/crysister/rtl9617c-toys\.git).*#\1^c99f6fc2483d2eeb0ddbe014b9391a733682df81#' feeds.conf.default
+          grep '^src-git rtl9617c' feeds.conf.default
+
+      - name: 更新并安装 feeds（含 rtl9617c 子模块）
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a || { echo "feeds update 失败，重试一次..."; sleep 15; ./scripts/feeds update -a; }
+
+          # rtl9617c-packages 用 git submodule 聚合 PON/PE/QoS/IPTV 等子仓库，必须递归拉齐
+          if [ -f feeds/rtl9617c/.gitmodules ]; then
+            (cd feeds/rtl9617c && git submodule update --init --recursive)
+          fi
+          if [ -x feeds/rtl9617c/apply-luci-patches.sh ]; then
+            ./feeds/rtl9617c/apply-luci-patches.sh || echo "::warning::apply-luci-patches.sh 失败，继续编译"
+          fi
+
+          ./scripts/feeds install -a
+          ./scripts/feeds install -a -f -p rtl9617c
+          ./scripts/feeds install -a -f -p rtl9617c_toys
+
+          if [ "${{ inputs.istore }}" = "true" ]; then
+            ./scripts/feeds install -d y -p istore luci-app-store luci-lib-taskd luci-lib-xterm taskd || true
+            ls package/feeds/istore/ 2>/dev/null || true
+          fi
+
+          echo "--- 确认关键 RTL9617C 包已被 feeds 识别 ---"
+          ./scripts/feeds list -n | grep -E 'rtl9617c-(pon-control|pe-offload)|luci-app-rtl9617c-(pon|pe|qos-v2|iptv-v2|status-temp)' || true
+
+      - name: 把 iStore 包拷进主树（仅勾选时）
+        if: inputs.istore
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          # iStore 走 package/feeds 符号链接时，CONFIG_PACKAGE_luci-app-store 会在
+          # defconfig 阶段被静默裁掉；实测拷进 package/ 主树最稳
+          mkdir -p package/istore-local
+          cp -a feeds/istore/luci/luci-app-store package/istore-local/
+          cp -a feeds/istore/luci/luci-lib-taskd package/istore-local/
+          cp -a feeds/istore/luci/luci-lib-xterm package/istore-local/
+          cp -a feeds/istore/taskd package/istore-local/ 2>/dev/null || cp -a feeds/istore/luci/taskd package/istore-local/
+          rm -rf package/feeds/istore
+          ls -la package/istore-local/
+
+      - name: 生成 .config（固定机型 + 基础 + 自选插件）
+        env:
+          INPUT_PASSWALL: ${{ inputs.passwall }}
+          INPUT_OPENCLASH: ${{ inputs.openclash }}
+          INPUT_ISTORE: ${{ inputs.istore }}
+          INPUT_ADGUARDHOME: ${{ inputs.adguardhome }}
+          INPUT_ZEROTIER: ${{ inputs.zerotier }}
+          INPUT_UPNP_WOL_DDNS: ${{ inputs.upnp_wol_ddns }}
+          INPUT_DISKMAN: ${{ inputs.diskman }}
+          INPUT_DIAG_TOOLS: ${{ inputs.diag_tools }}
+          INPUT_INITRAMFS: ${{ inputs.initramfs }}
+          INPUT_EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          bash scripts/gen-config.sh build/seed.config
+          cp build/seed.config "$OPENWRT_DIR/.config"
+          echo "===== 本次 .config 种子 ====="
+          cat build/seed.config
+
+      - name: defconfig 并校验插件没被裁掉
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          rm -rf tmp
+          DC_LOG="$RUNNER_TEMP/defconfig.log"
+          if ! make defconfig > "$DC_LOG" 2>&1; then
+            echo "::error::make defconfig 失败"
+            tail -100 "$DC_LOG"
+            exit 1
+          fi
+          if grep -qiE 'override|choice state' "$DC_LOG"; then
+            echo "::warning::defconfig 出现 choice/override 提示（检查是否影响机型选择）："
+            grep -iE 'override|choice state' "$DC_LOG" | head -20 || true
+          fi
+          tail -20 "$DC_LOG"
+          bash ../scripts/verify-config.sh ../build/seed.config .config
+
+      - name: 预下载源码包
+        working-directory: openwrt
+        run: |
+          make download -j"$(nproc)" || make download -j"$(nproc)" || make download -j1 V=s
+          find dl -size -1024c -exec rm -f {} \; || true
+
+      - name: 编译固件
+        working-directory: openwrt
+        run: |
+          export CCACHE_DIR="$PWD/.ccache"
+          ccache -z || true
+          make -j"$(nproc)" || make -j1 V=s
+          ccache -s || true
+
+      # 失败也保存：已下载的源码包（dl）和编译缓存（.ccache）下次直接复用
+      - name: 保存 ccache 与 dl 下载缓存（失败也保存）
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            openwrt/.ccache
+            openwrt/dl
+          key: pt1570-${{ hashFiles('configs/**', 'scripts/**', 'packages/**', 'files/**') }}-${{ inputs.source_ref }}-${{ github.run_id }}
+
+      - name: 收集产物并核对 manifest
+        run: |
+          set -euo pipefail
+          TARGET_DIR="openwrt/bin/targets/taurus/generic"
+          mkdir -p release
+          find "$TARGET_DIR" -maxdepth 1 -type f \
+            \( -name '*.itb' -o -name '*.bin' -o -name '*.tar' -o -name 'sha256sums' \
+               -o -name '*.manifest' -o -name 'profiles.json' -o -name 'config.buildinfo' \
+               -o -name 'feeds.buildinfo' -o -name 'version.buildinfo' \) \
+            -exec cp -v {} release/ \;
+          ls -lh release/
+
+          MF=$(ls "$TARGET_DIR"/*.manifest 2>/dev/null | head -1)
+          if [ -z "$MF" ]; then
+            echo "::error::未找到固件 manifest（$TARGET_DIR/*.manifest）"
+            exit 1
+          fi
+          echo "manifest: $MF"
+
+          fail=0
+          while read -r p; do
+            [ -n "$p" ] || continue
+            if grep -qE "^${p} " "$MF"; then
+              echo "OK      ${p}"
+            else
+              case "$p" in
+                luci-app-passwall|luci-app-openclash|openclash-core-meta|luci-app-store|luci-app-adguardhome|adguardhome|zerotier|luci-app-rtl9617c-pon|luci-app-rtl9617c-pe|luci-app-rtl9617c-qos-v2|luci-app-rtl9617c-iptv-v2|luci-app-rtl9617c-status-temp|luci-theme-argon|uhttpd|dnsmasq-full)
+                  echo "::error::${p} 不在固件 manifest 里"; fail=1 ;;
+                *)
+                  echo "::warning::${p} 不在 manifest 里（可能被依赖合并或改名，不影响启动）" ;;
+              esac
+            fi
+          done < build/expected-packages.txt
+
+          # PassWall 只保留 Sing-Box 内核时，确认没有把 Xray 带进固件
+          if [ "${{ inputs.passwall }}" != "none" ]; then
+            if grep -qE '^sing-box ' "$MF"; then
+              echo "OK      sing-box"
+            else
+              echo "::error::sing-box 不在固件 manifest 里（PassWall 只保留 Sing-Box 内核）"; fail=1
+            fi
+            for p in xray-core xray-plugin; do
+              if grep -qE "^${p} " "$MF"; then
+                echo "::error::${p} 不应打包进固件（PassWall 只保留 Sing-Box 内核）"; fail=1
+              else
+                echo "OK      ${p} 未打包"
+              fi
+            done
+          fi
+
+          # 默认网络/账号 overlay 是否已成功注入源码树
+          for f in openwrt/files/etc/uci-defaults/99-zz-pt1570-defaults openwrt/files/etc/board.d/99-zz-pt1570-ports; do
+            if [ -f "$f" ]; then
+              echo "OK      $f 已注入"
+            else
+              echo "::error::$f 未注入"; fail=1
+            fi
+          done
+          exit ${fail}
+
+      - name: 写 Release 说明
+        run: |
+          {
+            echo "## ImmortalWrt RTL9617C PT1570-R10 ${{ steps.src.outputs.tag }}"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 源码 | \`crysister/rtl9617c-immortalwrt@${{ inputs.source_ref }}\` \`${{ steps.src.outputs.sha }}\` |"
+            echo "| 平台 / 机型 | \`taurus/generic\` / \`youhua_pt1570_r10_4ge\` |"
+            echo "| PassWall | ${{ inputs.passwall }} |"
+            echo "| OpenClash | ${{ inputs.openclash }} |"
+            echo "| iStore | ${{ inputs.istore }} |"
+            echo "| AdGuardHome | ${{ inputs.adguardhome }} |"
+            echo "| ZeroTier | ${{ inputs.zerotier }} |"
+            echo "| UPnP/WOL/DDNS | ${{ inputs.upnp_wol_ddns }} |"
+            echo "| DiskMan | ${{ inputs.diskman }} |"
+            echo "| 诊断工具 | ${{ inputs.diag_tools }} |"
+            echo "| initramfs | ${{ inputs.initramfs }} |"
+            echo "| 额外包 | \`${{ inputs.extra_packages }}\` |"
+            echo "| 默认有线口 | LAN1=WAN，LAN2-4=LAN（192.168.2.1） |"
+            echo "| 默认账号 | root / root |"
+            echo "| 默认时区 / 界面 | Asia/Shanghai，中文，Argon 主题 |"
+            echo "| WiFi 默认地区 | 2.4G / 5G = US |"
+            echo "| 内置原生组件 | PON 控制 / PE 协处理器 / QoS v2 / IPTV v2 / 温度挂件 |"
+            echo ""
+            echo "产物：\`*-squashfs-sysupgrade.itb\`（正式固件）、\`*-initramfs-recovery.itb\`（内存版/救砖）、\`sha256sums\`、\`*.manifest\`"
+            echo ""
+            echo "刷机提示：仅适用于友华 PT1570-R10（4GE）；不要刷 PT1570-H10-CU / H10-CT（2.5G）机型。先核对 \`sha256sum\`，首刷/救砖用 \`initramfs-recovery.itb\`，正常升级在 ImmortalWrt 里 \`sysupgrade\`。"
+          } > build/notes.md
+          cat build/notes.md
+
+      - name: 上传 Actions 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: pt1570-r10-${{ steps.src.outputs.sha }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 15
+
+      - name: 发布 Release
+        if: inputs.publish_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.src.outputs.tag }}
+          name: "ImmortalWrt PT1570-R10 ${{ steps.src.outputs.tag }}"
+          body_path: build/notes.md
+          files: release/*
